@@ -1,80 +1,81 @@
-#include <endian.h>
+#include <ctype.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 #include <string.h>
+#include <unistd.h>
 
-#include "NAME_LIST.h"
-#include "hash.h"
+#include "crypt.h"
 
-// func(key, berry) -> gifter (authenticated)
-int authenticate(unsigned long long key, unsigned int berry);
-
-// func(gifter_idx) -> giftee_id
-int match(int gifter, unsigned int berry);
-
-// Needs to undo keygen
-int authenticate(unsigned long long key, unsigned int berry)
+static void wrong_key(void)
 {
-    for(int i = 0; i < NUM_NAMES; i++)
-    {
-        srand(berry);
-        if (hash(i) == key){
-            return i;
-        }
-    }
-
     fputs("WRONG KEY IDIOT!!\n", stderr);
-    exit(-67);
+    exit(67);
 }
 
-int match(int gifter, unsigned int berry)
+/* Accepts the key itself or a path to a key file. Returns the hex string. */
+static const char *read_key(const char *arg, char *buf, size_t bufsize)
 {
-    srand(berry);
-    int idxs[NUM_NAMES];
-
-    for (int i = 0; i < NUM_NAMES; i++)
+    FILE *f = fopen(arg, "r");
+    if (f == NULL)
     {
-        idxs[i] = i;
+        return arg;
     }
-
-    for (int i = NUM_NAMES-1; i >= 1; i--)
+    if (fgets(buf, (int)bufsize, f) == NULL)
     {
-        int j = rand() % i;
-
-        int swap = idxs[i];
-        idxs[i] = idxs[j];
-        idxs[j] = swap;
+        buf[0] = '\0';
     }
+    fclose(f);
 
-    // find k s.t. idxs[k] == gifter
-    for (int i = 0; i < NUM_NAMES; i++)
+    size_t len = strlen(buf);
+    while (len > 0 && isspace((unsigned char)buf[len - 1]))
     {
-        if (idxs[i] == gifter)
-        {
-            return idxs[(i+1) % (NUM_NAMES)];
-        }
+        buf[--len] = '\0';
     }
-
-    fputs("PANIC\n", stderr);
-    exit(-1);
+    return buf;
 }
-
 
 /**
-Take in a private key and a decoder berry to match to a user, 
-fail on unknown key, then generate a one-to-one mapping 
-from x->y where x,y are names, x!=y
+Decodes a key made by keygen and prints who you're getting a gift for.
+Fails on any key that wasn't made by keygen (including typos).
 */
-int main(int argc, char* argv[])
+int main(int argc, char *argv[])
 {
+    if (argc != 2)
+    {
+        fprintf(stderr, "usage: %s <key or key file>\n", argv[0]);
+        return 2;
+    }
 
-    char* endptr;
-    unsigned long long key = strtoull(argv[1], &endptr, 10);
-    unsigned long berry = strtoul(argv[2], &endptr, 10);
+    char buf[TOKEN_HEX_LEN + 8];
+    const char *hex = read_key(argv[1], buf, sizeof buf);
 
-    int gifter_idx = authenticate(key, berry);
-    printf("Welcome %s! Preparing your match", NAMES[gifter_idx]);
+    unsigned char token[TOKEN_BYTES];
+    if (hex_decode(hex, token, TOKEN_BYTES) != 0)
+    {
+        wrong_key();
+    }
+
+    unsigned char *plain = token + TOKEN_NONCE_LEN;
+    keystream_xor(plain, TOKEN_PLAIN_LEN, token);
+
+    const unsigned char *tag = plain;
+    const unsigned char *name = plain + TOKEN_TAG_LEN;
+    const unsigned char *c = name + TOKEN_NAME_LEN;
+    uint32_t stored = ((uint32_t)c[0] << 24) | ((uint32_t)c[1] << 16) |
+                      ((uint32_t)c[2] << 8) | (uint32_t)c[3];
+
+    if (stored != checksum(token, TOKEN_NONCE_LEN + TOKEN_TAG_LEN + TOKEN_NAME_LEN) ||
+        tag[0] != 'S' || tag[1] != 'S' || !isdigit(tag[2]) || !isdigit(tag[3]) ||
+        tag[4] != ':' || name[0] == '\0')
+    {
+        wrong_key();
+    }
+
+    char giftee[TOKEN_NAME_LEN + 1] = {0};
+    memcpy(giftee, name, TOKEN_NAME_LEN);
+
+    printf("Welcome to Secret Santa 20%c%c! Preparing your match", tag[2], tag[3]);
     for (int i = 0; i < 5; i++)
     {
         putc('.', stdout);
@@ -83,8 +84,7 @@ int main(int argc, char* argv[])
     }
     putc('\n', stdout);
 
-    int giftee_idx = match(gifter_idx, berry);
-    printf("You must get a gift for %s!\n", NAMES[giftee_idx]);
-
+    printf("You must get a gift for %s!\n", giftee);
     printf("I am santa, I will give you a gift!!!!\n");
+    return 0;
 }
